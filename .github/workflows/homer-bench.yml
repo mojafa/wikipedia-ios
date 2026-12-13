@@ -1,22 +1,22 @@
-name: Run Unit Tests
+# Homer benchmark: Wikipedia's own unit-test job (run_unit_tests.yml), the same
+# steps on both sides.
+#  - github-bench: GitHub's xcode-27 image. It restores Xcode's compilation cache
+#    from the Actions cache as upstream PR runs do, and saves one when nothing
+#    matched, the role upstream's nightly run on main plays.
+#  - homer-bench: a Homer Mac. DerivedData, which holds the compilation cache,
+#    stays on local disk between jobs, so the cache steps are skipped.
+# Changes from upstream: push trigger on the bench branches, the runner label,
+# Xcode 27.2 and iOS 27.2 on both sides (the Homer Mac has 27.2; upstream pins
+# 27.1 and iOS 27.0), and no Ubuntu report job.
+name: Homer Bench
 
 on:
-  pull_request:
-    branches:
-      - 'main'
-      - 'release-candidate/**'
-      - 'hotfix/**'
-  # A nightly run on main fills the compilation cache that PR runs start from (see
-  # below). It runs once a day, outside working hours, rather than on every merge,
-  # so it doesn't compete with PRs for macOS runners. It runs after the 02:00 UTC
-  # nightly UI tests. Scheduled runs always use the default branch (main).
-  schedule:
-    - cron: '17 4 * * *'
-  workflow_dispatch:
+  push:
+    branches: ["homer-bench", "github-bench"]
 
 env:
-  XCODE_VERSION: "27.1"
-  IOS_VERSION: "27.0"
+  XCODE_VERSION: "27.2"
+  IOS_VERSION: "27.2"
   SIMULATOR_NAME: "iPhone 17"
   # Xcode's compilation cache (Xcode 26+). It stores compiler outputs keyed by the
   # content of their inputs, so unlike a DerivedData cache it still hits after
@@ -51,7 +51,7 @@ concurrency:
 # times over. Then the simulator boots and the three test runs follow.
 jobs:
   test:
-    runs-on: xcode-27
+    runs-on: ${{ github.ref_name == 'github-bench' && 'xcode-27' || 'macos-homer' }}
     permissions:
       actions: read
       contents: read
@@ -75,7 +75,8 @@ jobs:
       # The cache steps never fail the job: without a cache, xcodebuild just
       # compiles from scratch.
       - name: Restore compilation cache
-        if: github.event_name != 'schedule'
+        id: restore-cache
+        if: github.ref_name == 'github-bench'
         continue-on-error: true
         uses: actions/cache/restore@v6
         with:
@@ -114,7 +115,7 @@ jobs:
           mode: build
 
       - name: Save compilation cache
-        if: ${{ !cancelled() && github.event_name == 'schedule' }}
+        if: ${{ !cancelled() && github.ref_name == 'github-bench' && steps.restore-cache.outputs.cache-matched-key == '' }}
         continue-on-error: true
         uses: actions/cache/save@v6
         with:
@@ -157,37 +158,3 @@ jobs:
           destination: ${{ steps.simulator.outputs.destination }}
           simulator-udid: ${{ steps.simulator.outputs.udid }}
           mode: test
-
-  # Branch protection on main requires checks named "Test Wikipedia", "Test
-  # WMFComponents" and "Test WMFData", the names of the per-scheme jobs this
-  # workflow used to have. These jobs keep reporting those names from the shared
-  # job's results, on cheap Ubuntu runners, so PRs aren't left waiting for checks
-  # that never come. Once the required check is switched to "Test Wikipedia,
-  # WMFComponents and WMFData", delete these jobs and the test job's outputs.
-  #
-  # Skipped counts as a failure: a scheme's tests are skipped when its build
-  # fails, or, for WMFData, when the fixture lint fails.
-  report:
-    needs: test
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    permissions: {}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - scheme: Wikipedia
-            output: wikipedia
-          - scheme: WMFComponents
-            output: wmfcomponents
-          - scheme: WMFData
-            output: wmfdata
-    name: Test ${{ matrix.scheme }}
-    steps:
-      - name: Report the ${{ matrix.scheme }} tests from the shared test job
-        env:
-          SCHEME: ${{ matrix.scheme }}
-          OUTCOME: ${{ needs.test.outputs[matrix.output] }}
-        run: |
-          echo "${SCHEME} tests: ${OUTCOME:-did not run}"
-          test "${OUTCOME}" = "success"
